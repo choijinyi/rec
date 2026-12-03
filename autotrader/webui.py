@@ -19,6 +19,8 @@ from .analysis import ClaudeAnalyst, ClaudeCodeAnalyst
 from .kiwoom_rest import (
     KiwoomRestClient, KiwoomRestError, _read_parser, load_config,
 )
+from .daily2 import VERSIONS as DAILY2_VERSIONS
+from .daily2_engine import LIVE_LOCK, Daily2Engine
 from .scalper import ScalpConfig, Scalper
 from .splitter import MODES as SPLIT_MODES
 from .splitter import SplitTrader, build_plan, market_of_code
@@ -86,6 +88,9 @@ class AppState:
         self._split_lock = threading.Lock()
         self._clients: dict[tuple, object] = {}
         self._bp: dict[str, dict] = {}
+        # DAILY 2% 전략 (모의매매 전용)
+        self.daily2: Daily2Engine | None = None
+        self.daily2_thread: threading.Thread | None = None
 
     def _client(self, market: str, cfg: dict | None = None):
         """시장별 API 클라이언트. AI 단타와 분할 매매가 하나를 같이 쓴다."""
@@ -471,6 +476,80 @@ class AppState:
             thread.start()
             return {"ok": True}
 
+    # ── DAILY 2% 전략 (모의매매 전용) ─────────────────────
+    def _daily2_options(self) -> dict:
+        """config.ini [daily2]: gap_open, holidays, early_closes (없으면 기본값)."""
+        parser = _read_parser(self.config_path)
+        section = parser["daily2"] if parser.has_section("daily2") else {}
+
+        def dates(key: str) -> list:
+            out = []
+            for part in str(section.get(key, "")).replace(";", ",").split(","):
+                part = part.strip()
+                if part:
+                    try:
+                        out.append(datetime.strptime(part, "%Y-%m-%d").date())
+                    except ValueError:
+                        raise ValueError(f"[daily2] {key} 날짜 형식이 틀렸다: {part} "
+                                         f"(YYYY-MM-DD)")
+            return out
+
+        return {"gap_open": (section.get("gap_open", "exact").strip().lower()
+                             or "exact"),
+                "holidays": dates("holidays"),
+                "early_closes": dates("early_closes")}
+
+    def daily2_start(self, version: str = "STR-V5A", capital="4900",
+                     mode: str = "PAPER", **_ignored) -> dict:
+        with self.lock:
+            if self.daily2 and self.daily2_thread and self.daily2_thread.is_alive():
+                return {"error": "DAILY 2% 모의매매가 이미 실행 중이다."}
+            if str(mode or "PAPER").upper() != "PAPER":
+                return {"error": LIVE_LOCK}
+            if version not in DAILY2_VERSIONS:
+                return {"error": "전략 버전을 골라야 한다."}
+            try:
+                base = Path(self.config_path).resolve()
+                engine = Daily2Engine(
+                    api=self._client("us"), version=version, mode="PAPER",
+                    base_capital=_parse_float(capital, "기준 원금"),
+                    state_path=str(base.with_name("autotrader_state_daily2.json")),
+                    journal_path=str(base.with_name(
+                        "autotrader_journal_daily2.jsonl")),
+                    **self._daily2_options())
+                engine.restore_state()
+            except (ValueError, PermissionError, KiwoomRestError) as e:
+                return {"error": str(e)}
+            thread = threading.Thread(target=engine.run, daemon=True)
+            self.daily2, self.daily2_thread = engine, thread
+            thread.start()
+            return {"ok": True}
+
+    def daily2_action(self, action: str = "", **_ignored) -> dict:
+        engine = self.daily2
+        if engine is None:
+            return {"error": "DAILY 2% 모의매매가 실행 중이 아니다."}
+        if action == "halt":
+            engine.halt(True)
+        elif action == "resume":
+            engine.halt(False)
+        elif action == "flatten":
+            engine.flatten()
+        elif action == "stop":
+            engine.stop()
+        else:
+            return {"error": f"알 수 없는 요청: {action}"}
+        return {"ok": True}
+
+    def daily2_status(self) -> dict:
+        engine = self.daily2
+        if engine is None:
+            return {"running": False, "live_lock": LIVE_LOCK}
+        out = engine.snapshot()
+        out["running"] = bool(self.daily2_thread
+                              and self.daily2_thread.is_alive())
+        return out
+
     def stop(self) -> dict:
         with self.lock:
             if self.trader is None:
@@ -544,6 +623,7 @@ class AppState:
             "selection_note": "", "review_note": "", "ai": self.ai_label,
             "chart_code": "", "holdings": [],
             "split": {"jobs": [], "events": []}, "buying_power": None,
+            "daily2": self.daily2_status(),
         }
         for engine in list(self.splitters.values()):
             out["split"]["jobs"] += engine.snapshot()
@@ -709,6 +789,23 @@ th{color:var(--dim);font-weight:400} td:first-child,th:first-child{text-align:le
   <ul id="spLog"></ul>
 </div>
 
+<div class="panel"><h2>DAILY 2% 전략 <span class="badge mock">모의매매 전용</span> <span class="fixed">(SOXL·SOXS · 증권사에 주문을 내지 않고 장부에만 적습니다 · 실거래는 검증·승인 전 잠금)</span></h2>
+  <div class="row">
+    <span><label>전략</label><br><select id="d2Version"><option value="STR-V5A">V5-A (ATR 가변 비중)</option><option value="STR-V4A">V4-A (고정 100%)</option></select></span>
+    <span><label>기준 원금 ($)</label><br><input id="d2Capital" value="4900" size="7" title="모의 계좌의 시작 금액입니다. 실제 잔고와는 무관합니다"></span>
+    <button id="d2StartBtn" onclick="d2Start()">모의매매 시작</button>
+    <button id="d2HaltBtn" onclick="d2Act(d2Halted?'resume':'halt')" title="새 진입만 막습니다. 보유 중인 모의 포지션의 익절·손절 감시는 계속됩니다">긴급정지</button>
+    <button onclick="d2Act('flatten')" title="보유 중인 모의 포지션을 지금 가격에 정리합니다">전량 청산</button>
+    <button class="danger" onclick="d2Act('stop')" title="DAILY 2% 모의매매 루프를 멈춥니다">중지</button>
+  </div>
+  <div class="warn" id="d2Msg"></div>
+  <div id="d2Status">시작 전입니다. 후보 시각(미국 동부 06:45·07:30·10:45·11:30·12:30·13:30·14:30·15:15)에 조건을 평가합니다.</div>
+  <table><thead><tr><th>조건</th><th>결과</th><th>값</th></tr></thead>
+  <tbody id="d2Checks"><tr><td colspan="3">아직 평가 전입니다.</td></tr></tbody></table>
+  <div class="fixed" id="d2Gate"></div>
+  <ul id="d2Log"></ul>
+</div>
+
 <div id="chartWrap"><canvas id="chart" width="1040" height="200"></canvas></div>
 
 <div class="cols">
@@ -801,6 +898,40 @@ function spJobHtml(j){
       "</td><td>"+sell+"</td><td>"+st+(l&&l.rounds?" · "+l.rounds+"회 완료":"")+"</td></tr>";}
   return h+"</tbody></table>";
 }
+let d2Halted=false;
+async function d2Start(){
+  const r=await api("/api/daily2/start",{version:$("d2Version").value,capital:$("d2Capital").value.trim()});
+  $("d2Msg").textContent=r.error||"DAILY 2% 모의매매를 시작했습니다 - 증권사 주문은 내지 않습니다";
+}
+async function d2Act(action){
+  if(action==="flatten"&&!confirm("보유 중인 모의 포지션을 지금 가격에 정리합니다. 진행할까요?"))return;
+  const r=await api("/api/daily2/action",{action:action});
+  $("d2Msg").textContent=r.error||"요청 접수 - 5초 안에 처리됩니다";
+}
+function d2Render(d){
+  if(!d)return;
+  d2Halted=!!d.halted;
+  $("d2HaltBtn").textContent=d2Halted?"긴급정지 해제":"긴급정지";
+  $("d2HaltBtn").className=d2Halted?"paused":"";
+  if(d.version===undefined){$("d2Gate").textContent=d.live_lock||"";return;}
+  const tone=v=>v>=0?"pos":"neg",pct=v=>(v>=0?"+":"")+Number(v).toFixed(2)+"%";
+  let h="<b>"+esc(d.version_label)+"</b> · "+(d.running?esc(d.status):"중지됨")+" · "+esc(d.et)+" · 다음 후보 "+esc(d.next)+
+    "<br>모의 자산 $"+fmt(d.equity)+" (누적 <span class='"+tone(d.total_ret)+"'>"+pct(d.total_ret)+"</span>) · 오늘 <span class='"+tone(d.day_ret)+"'>"+pct(d.day_ret)+
+    "</span> ("+d.day_trades+"회) · 거래 "+d.trades+"회 (익절 "+d.targets+", 수익 "+d.wins+")";
+  const p=d.position;
+  if(p)h+="<br>보유 <b>"+esc(p.ticker)+"</b> "+p.qty+"주 @"+fmt(p.entry)+" · 현재 "+fmt(p.last)+" (<span class='"+tone(p.unrealized)+"'>"+pct(p.unrealized)+
+    "</span>) · 익절 "+fmt(p.tp)+" / 손절 "+fmt(p.sl)+" · 비중 "+Math.round(p.weight*100)+"%";
+  const e=d.last_eval;
+  if(e)h+="<br>최근 판단 "+esc(e.label)+": "+esc(e.reason||"-");
+  if(d.last_error)h+="<br><span class='neg'>"+esc(d.last_error)+"</span>";
+  $("d2Status").innerHTML=h;
+  $("d2Checks").innerHTML=(e&&e.checks&&e.checks.length)?e.checks.map(c=>"<tr><td>"+esc(c.name)+"</td><td class='"+
+    (c.state==="통과"?"pos":c.state==="실패"?"neg":"")+"'>"+esc(c.state)+"</td><td>"+esc(c.detail)+"</td></tr>").join("")
+    :"<tr><td colspan='3'>아직 평가 전입니다.</td></tr>";
+  const g=d.gate||[];
+  $("d2Gate").textContent="실거래 잠금 · 승인 게이트(제안 기준): "+g.map(x=>x.name+" "+x.state+(x.detail?"("+x.detail+")":"")).join(" · ");
+  $("d2Log").innerHTML=[...(d.recent||[]),...((d.events||[]).slice().reverse())].slice(0,12).map(x=>"<li>"+esc(x)+"</li>").join("");
+}
 let buyPaused=false;
 async function pauseBuys(){
   const r=await api("/api/pause",{paused:!buyPaused});
@@ -833,6 +964,7 @@ async function refresh(){
       $("bpNote").textContent=usd?("달러 예수금 $"+fmt(bd.deposit)+" · 원화 "+Math.round(bd.krw_deposit).toLocaleString()+"원"):("예수금 "+Math.round(bd.deposit).toLocaleString()+"원");
     }else{$("stBP").textContent=bp&&bp.error?"조회 실패":"조회 중";$("bpTime").textContent="";
       $("bpNote").textContent=bp&&bp.error?bp.error:"";}
+    d2Render(s.daily2);
     const jobs=(s.split&&s.split.jobs)||[];
     $("spJobs").innerHTML=jobs.length?jobs.map(spJobHtml).join(""):"등록된 분할 매매가 없습니다.";
     $("spLog").innerHTML=((s.split&&s.split.events)||[]).slice().reverse().map(e=>"<li>"+esc(e)+"</li>").join("");
@@ -959,6 +1091,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(self.state.split_start(**body))
             elif self.path == "/api/split/action":
                 self._send(self.state.split_action(**body))
+            elif self.path == "/api/daily2/start":
+                self._send(self.state.daily2_start(**body))
+            elif self.path == "/api/daily2/action":
+                self._send(self.state.daily2_action(**body))
             elif self.path == "/api/adopt":
                 self._send(self.state.adopt(body.get("code", ""),
                                             body.get("mode", "")))
@@ -988,4 +1124,6 @@ def run_ui(config_path: str = "config.ini", port: int = 8899,
             state.trader.stop()
         for engine in state.splitters.values():
             engine.stop()
+        if state.daily2:
+            state.daily2.stop()
         server.server_close()
