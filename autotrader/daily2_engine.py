@@ -7,10 +7,13 @@ DAILY 2% PRD·기술 명세를 따른다(요약은 docs/DAILY2.md). 이 엔진�
 수수료·슬리피지 모델로 가정해 장부에 적는다.
 
 동작:
-- 후보 시각(ET 06:45 … 15:15)에 7종목 5분봉과 SOXX 일봉을 읽어 조건을 평가한다.
-- 신호가 나오면 그 시점 가격 ×(1+슬리피지)에 샀다고 적고, 순수익 +2% 익절가와
-  손절가(당일 손실이 -2%를 넘지 않게 조정)를 정한다.
+- 후보 시각(ET 06:45 … 15:15)에 7종목 5분봉과 일봉을 읽어, '문서 기준'과
+  '모험적' 두 프로필의 조건을 모두 평가하고 기록한다(분석이 목적이다).
+- 고른 프로필에서 신호가 나오면 그 시점 가격 ×(1+슬리피지)에 샀다고 적고, 순수익
+  +2% 익절가와 손절가(당일 손실이 -2%를 넘지 않게 조정)를 정한다.
 - 익절·손절·세션 종료 가운데 먼저 오는 것으로 청산한다. 세션당 1회, 하루 2회.
+- 두 프로필의 모든 신호는 모의 계좌와 별개로 '가상 추적'한다: 같은 익절·손절
+  규칙으로 결과와 보유 중 최대 상승·하락 폭을 적어, 조건을 비교할 수 있게 한다.
 - 데이터가 없거나 오래됐으면 진입하지 않는다(fail-closed).
 
 키움 시세로 연구 조건을 그대로 재현하지 못하는 부분(알려진 차이):
@@ -21,8 +24,10 @@ DAILY 2% PRD·기술 명세를 따른다(요약은 docs/DAILY2.md). 이 엔진�
 
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import hashlib
+import io
 import json
 import logging
 import os
@@ -116,8 +121,9 @@ def to_day_bars(rows: list[dict], offset: int, shift: int,
 
 
 class Daily2Engine:
-    def __init__(self, api, version: str = "STR-V5A", mode: str = "PAPER",
-                 base_capital: float = 4900.0,
+    def __init__(self, api, base_capital: float | None = None,
+                 version: str = "STR-V5A", profile: str = "strict",
+                 mode: str = "PAPER",
                  utc_clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.timezone.utc),
                  sleep: Callable[[float], None] | None = None,
                  state_path: str | None = None, journal_path: str | None = None,
@@ -128,12 +134,17 @@ class Daily2Engine:
             raise PermissionError(LIVE_LOCK)
         if version not in d2.VERSIONS:
             raise ValueError(f"전략 버전을 알 수 없다: {version}")
-        if base_capital <= 0:
-            raise ValueError("기준 원금은 0보다 커야 한다")
+        if profile not in d2.PROFILES:
+            raise ValueError(f"조건 프로필을 알 수 없다: {profile}")
+        if base_capital is None or base_capital <= 0:
+            raise ValueError("기준 원금을 입력해야 한다 (0보다 큰 금액)")
         if gap_open not in ("exact", "first"):
             raise ValueError("gap_open은 exact 또는 first 여야 한다")
         self.api = api
         self.version = version
+        self.profile = profile
+        # 모험적 조건은 문서의 전략과 다른 버전으로 적는다
+        self.strategy_id = version + ("-ADV" if profile == "adventure" else "")
         self.mode = mode
         self.base_capital = float(base_capital)
         self.utc_clock = utc_clock
@@ -158,6 +169,10 @@ class Daily2Engine:
         self.evaluated: list[str] = []        # 평가를 마친 "날짜 분"
         self.halted = False                   # 긴급정지: 신규 진입만 막는다
         self.last_eval: dict | None = None
+        # 분석용 기록: 후보별 두 프로필의 판단, 신호 가상 추적(진행 중·끝난 것)
+        self.evals: list[dict] = []
+        self.shadows: list[dict] = []
+        self.signals: list[dict] = []
         self.events: list[str] = []
         self.status = "대기"
         self.last_error = ""
@@ -166,6 +181,7 @@ class Daily2Engine:
         self._tries: dict[str, int] = {}      # 후보 시각별 재시도 횟수
         self._retry_at: dt.datetime | None = None
         self._gate_cache: tuple | None = None
+        self._analysis_cache: tuple | None = None
         self._lock = threading.RLock()
         self._running = False
 
@@ -183,8 +199,9 @@ class Daily2Engine:
             with open(self.journal_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(
                     {"time": self.utc_clock().isoformat(timespec="seconds"),
-                     "kind": kind, "version": self.version, "mode": self.mode,
-                     **data}, ensure_ascii=False, default=str) + "\n")
+                     "kind": kind, "version": self.strategy_id,
+                     "mode": self.mode, **data},
+                    ensure_ascii=False, default=str) + "\n")
         except OSError as e:
             logger.warning("DAILY2 매매일지 저장 실패: %s", e)
 
@@ -242,6 +259,8 @@ class Daily2Engine:
     def _block_reason(self, session: str, day: dt.date) -> str:
         if self.halted:
             return "긴급정지 상태"
+        if self.position:
+            return "이미 보유 중이다"
         if d2.close_minute(day, self.early_closes) != d2.REG_CLOSE:
             return "조기폐장일에는 새로 진입하지 않는다"
         if session in self.day["sessions"]:
@@ -256,49 +275,60 @@ class Daily2Engine:
     def _evaluate(self, minute: int, day: dt.date, close: int) -> None:
         now = self.utc_clock()
         session = d2.session_of(minute, close)
+        key = f"{day.isoformat()} {minute}"
         result = {"date": day.isoformat(), "minute": minute,
                   "label": minute_label(minute, now), "session": session,
-                  "regime": 0, "checks": [], "ticker": None, "reason": "",
-                  "data_hash": ""}
+                  "profile": self.profile, "regime": 0, "checks": [],
+                  "ticker": None, "reason": "", "data_hash": "", "profiles": {}}
         self.last_eval = result
         try:
             closes = self._daily_closes("SOXX", day)
-            z = result["regime"] = d2.regime(closes)
-            if len(closes) < d2.MIN_DAILY_BARS:
-                result["checks"] = [{"name": "SOXX 국면", "state": d2.UNKNOWN,
-                                     "detail": f"일봉 {len(closes)}개 — 55개가 "
-                                               f"필요하다"}]
-                result["reason"] = "일봉 준비 부족"
-                return
-            if z == 0:
-                result["checks"] = d2.explain(0, {}, None)
-                result["reason"] = "횡보 국면 — 진입 없음"
-                return
-            etf_code = "SOXL" if z == 1 else "SOXS"
-            bars, result["data_hash"] = self._fetch_bars(
-                d2.FEATURE_TICKERS + (etf_code,), day)
-            features = {}
-            for code in d2.FEATURE_TICKERS:
-                prior = self._daily_closes(code, day)[-1]
-                features[code] = d2.ticker_features(bars[code], minute, prior,
-                                                    close, self.gap_open)
-            etf = d2.etf_state(bars[etf_code], minute, close)
-            result["checks"] = d2.explain(z, features, etf)
-            ticker = d2.signal(z, features, etf)
-            if ticker is None:
+            bars, result["data_hash"] = self._fetch_bars(d2.TICKERS, day)
+            prior = {code: self._daily_closes(code, day)[-1]
+                     for code in d2.FEATURE_TICKERS}
+            decisions = {name: d2.decide(name, closes, bars, minute, prior,
+                                         close, self.gap_open)
+                         for name in d2.PROFILES}
+            result["profiles"] = {
+                name: {"z": dec["z"], "ticker": dec["ticker"],
+                       "checks": dec["checks"]}
+                for name, dec in decisions.items()}
+            # 분석용 원자료: 프로필과 무관하게 계산되는 값
+            result["raw"] = {
+                "features": {code: d2.loose_features(bars[code], minute,
+                                                     prior[code], close)
+                             for code in d2.FEATURE_TICKERS},
+                "etf": {code: d2.etf_state_loose(bars[code], minute, close)
+                        for code in d2.ETFS}}
+            mine = decisions[self.profile]
+            result.update(regime=mine["z"], checks=mine["checks"],
+                          ticker=mine["ticker"])
+            prices: dict[str, float] = {}
+
+            def price_of(ticker: str) -> float:
+                if ticker not in prices:
+                    prices[ticker] = float(self.api.current_price(ticker))
+                return prices[ticker]
+
+            for name, dec in decisions.items():      # 모든 신호를 가상 추적한다
+                if dec["ticker"]:
+                    self._shadow(name, dec["ticker"], session, day, minute,
+                                 price_of(dec["ticker"]))
+            if mine["ticker"] is None:
                 result["reason"] = "조건 미충족 — 현금 유지"
                 return
-            result["ticker"] = ticker
+            ticker = mine["ticker"]
             signal_id = hashlib.sha256("|".join(
-                (self.version, self.mode, day.isoformat(), session, str(minute),
-                 ticker)).encode()).hexdigest()[:16]
+                (self.strategy_id, self.mode, day.isoformat(), session,
+                 str(minute), ticker)).encode()).hexdigest()[:16]
             result["signal_id"] = signal_id
             blocked = self._block_reason(session, day)
             if blocked:
                 result["reason"] = f"신호 {ticker} — 진입하지 않음: {blocked}"
                 self._log(result["reason"])
                 return
-            self._enter(ticker, etf, session, signal_id, result)
+            self._enter(ticker, mine["etf"], session, signal_id, result,
+                        price_of(ticker))
         except StaleData as e:
             result["checks"] = result["checks"] or [
                 {"name": "시세", "state": d2.UNKNOWN, "detail": str(e)}]
@@ -309,17 +339,20 @@ class Daily2Engine:
                 {"name": "시세", "state": d2.UNKNOWN, "detail": str(e)[:80]}]
             result["reason"] = f"시세 조회 실패로 진입하지 않는다: {str(e)[:80]}"
         finally:
-            key = f"{day.isoformat()} {minute}"
             unknown = any(c["state"] == d2.UNKNOWN and c["name"] != "나머지 조건"
                           for c in result["checks"]) and not result["ticker"]
             self._tries[key] = self._tries.get(key, 0) + 1
-            if unknown and result["regime"] != 0 and self._tries[key] < 3:
+            if unknown and self._tries[key] < 3:
                 # 봉이 아직 덜 들어왔을 수 있다 — 30초 뒤 같은 후보를 다시 본다
                 self._retry_at = self.utc_clock() + dt.timedelta(seconds=30)
                 result["reason"] += " (30초 뒤 다시 확인)"
             else:
                 self.evaluated.append(key)
                 del self.evaluated[:-40]
+                if result["profiles"]:
+                    self.evals.append({"date": result["date"], "minute": minute,
+                                       "session": session, **result["profiles"]})
+                    del self.evals[:-1500]
                 self._journal("signal", **{k: v for k, v in result.items()
                                            if k != "label"})
                 if result.get("entered") and self.position:
@@ -327,8 +360,7 @@ class Daily2Engine:
                 self._save_state()
 
     def _enter(self, ticker: str, etf: dict, session: str, signal_id: str,
-               result: dict) -> None:
-        market = float(self.api.current_price(ticker))
+               result: dict, market: float) -> None:
         price = market * (1 + d2.SLIP)              # 매수 체결가(슬리피지 포함)
         w = d2.weight(etf["atr"], etf["close"], self.version)
         levels = d2.thresholds(price, w, self.day_equity)
@@ -346,16 +378,32 @@ class Daily2Engine:
             "weight": w, "tp": levels["target_trigger"],
             "sl": levels["stop_trigger"], "risk": levels["risk"],
             "conv": levels["conv"], "session": session, "signal_id": signal_id,
+            "date": self.day["date"], "high": market, "low": market,
             "opened_at": self.utc_clock().isoformat(timespec="seconds"),
             "last": market, "equity_before": self.equity}
         self.day["trades"] += 1
         self.day["sessions"].append(session)
         result["reason"] = f"신호 {ticker} — 모의 매수 {qty}주"
+        result["entered"] = True
         self._log(f"모의 매수: {ticker} {qty}주 @{price:,.2f} (비중 {w:.0%}, 익절 "
                   f"{levels['target_trigger']:,.2f} / 손절 "
                   f"{levels['stop_trigger']:,.2f}, 손절 폭 "
                   f"{levels['risk'] * 100:.2f}%)")
-        result["entered"] = True
+
+    def _shadow(self, profile: str, ticker: str, session: str, day: dt.date,
+                minute: int, market: float) -> None:
+        """신호 가상 추적: 모의 계좌와 무관하게 신호 하나의 결과만 따라간다."""
+        if any(s["profile"] == profile for s in self.shadows):
+            return                      # 그 프로필의 추적이 아직 끝나지 않았다
+        levels = d2.thresholds(market * (1 + d2.SLIP), 1.0)
+        self.shadows.append({
+            "profile": profile, "ticker": ticker, "session": session,
+            "date": day.isoformat(), "minute": minute,
+            "entry": market * (1 + d2.SLIP), "conv": levels["conv"],
+            "tp": levels["target_trigger"], "sl": levels["stop_trigger"],
+            "high": market, "low": market, "last": market})
+        self._log(f"신호 추적 시작[{d2.PROFILES[profile]}]: {ticker} "
+                  f"@{market:,.2f}")
 
     # ── 청산 ──────────────────────────────────────────────
     def _exit(self, market: float, reason: str) -> None:
@@ -371,7 +419,10 @@ class Daily2Engine:
                  "ret": ret, "account_ret": pnl / before if before else 0.0,
                  "pnl": pnl, "weight": pos["weight"], "reason": reason,
                  "session": pos["session"], "signal_id": pos["signal_id"],
-                 "date": self.day["date"], "opened_at": pos["opened_at"],
+                 "mfe": pos["high"] / pos["conv"] - 1,
+                 "mae": pos["low"] / pos["conv"] - 1,
+                 "date": pos.get("date") or self.day["date"],
+                 "opened_at": pos["opened_at"],
                  "closed_at": self.utc_clock().isoformat(timespec="seconds")}
         self.trades.append(trade)
         self.position = None
@@ -381,26 +432,73 @@ class Daily2Engine:
         self._journal("exit", **trade)
         self._save_state()
 
-    def _manage(self, minute: int, session: str, close: int) -> None:
+    @staticmethod
+    def _outcome(item: dict, price: float, minute: int, session: str,
+                 today: str, end: int, lead: int) -> tuple[float, str] | None:
+        """익절·손절·세션 종료 가운데 해당하는 것. 없으면 None."""
+        if price <= item["sl"]:
+            return price, "손절"               # 갭으로 더 낮으면 그 가격 그대로
+        if price >= item["tp"]:
+            return item["tp"], "익절"
+        if (item.get("date", today) != today or session != item["session"]
+                or minute >= end - lead):
+            return price, "세션 종료"
+        return None
+
+    def _tick(self, minute: int, session: str, close: int, today: str) -> None:
+        """보유 중인 모의 포지션과 진행 중인 신호 추적을 한 번 점검한다."""
+        tickers = {s["ticker"] for s in self.shadows}
+        if self.position:
+            tickers.add(self.position["ticker"])
+        prices = {}
+        for ticker in tickers:
+            try:
+                prices[ticker] = float(self.api.current_price(ticker))
+            except Exception as e:
+                self.last_error = f"DAILY2 시세 오류: {e}"
+                if self.position and self.position["ticker"] == ticker:
+                    self.status = f"보유 중 — 시세를 받지 못했다({str(e)[:40]})"
         pos = self.position
-        try:
-            price = float(self.api.current_price(pos["ticker"]))
-        except Exception as e:
-            self.last_error = f"DAILY2 시세 오류: {e}"
-            self.status = f"보유 중 — 시세를 받지 못했다({str(e)[:40]})"
-            return
-        pos["last"] = price
-        self.status = f"보유 중 · {pos['ticker']}"
-        end = d2.session_end(pos["session"], close)
-        if self._flatten:
-            self._flatten = False
-            self._exit(price, "전량 청산")
-        elif price <= pos["sl"]:
-            self._exit(price, "손절")           # 갭으로 더 낮으면 그 가격 그대로
-        elif price >= pos["tp"]:
-            self._exit(pos["tp"], "익절")
-        elif session != pos["session"] or minute >= end - self.exit_lead_min:
-            self._exit(price, "세션 종료")
+        if pos and pos["ticker"] in prices:
+            price = prices[pos["ticker"]]
+            pos["last"] = price
+            pos["high"], pos["low"] = max(pos["high"], price), min(pos["low"], price)
+            self.status = f"보유 중 · {pos['ticker']}"
+            end = d2.session_end(pos["session"], close)
+            if self._flatten:
+                self._flatten = False
+                self._exit(price, "전량 청산")
+            else:
+                out = self._outcome(pos, price, minute, session, today, end,
+                                    self.exit_lead_min)
+                if out:
+                    self._exit(*out)
+        changed = False
+        for shadow in list(self.shadows):
+            price = prices.get(shadow["ticker"])
+            if price is None:
+                continue
+            shadow["last"] = price
+            shadow["high"] = max(shadow["high"], price)
+            shadow["low"] = min(shadow["low"], price)
+            out = self._outcome(shadow, price, minute, session, today,
+                                d2.session_end(shadow["session"], close),
+                                self.exit_lead_min)
+            if out:
+                exit_price, reason = out
+                done = {k: shadow[k] for k in ("profile", "ticker", "session",
+                                               "date", "minute", "entry")}
+                done.update(exit=exit_price, reason=reason,
+                            ret=exit_price / shadow["conv"] - 1,
+                            mfe=shadow["high"] / shadow["conv"] - 1,
+                            mae=shadow["low"] / shadow["conv"] - 1)
+                self.signals.append(done)
+                del self.signals[:-2000]
+                self.shadows.remove(shadow)
+                self._journal("signal_outcome", **done)
+                changed = True
+        if changed:
+            self._save_state()
 
     # ── 루프 ──────────────────────────────────────────────
     def _roll_day(self, day: dt.date) -> None:
@@ -421,37 +519,46 @@ class Daily2Engine:
             trading = d2.is_trading_day(day, self.holidays)
             close = d2.close_minute(day, self.early_closes)
             session = d2.session_of(minute, close) if trading else ""
-            if self.position:
-                # 이월 금지: 다른 날·다른 세션으로 넘어온 포지션은 바로 정리한다
-                if self.position.get("date", self.day["date"]) != day.isoformat():
-                    session = ""
-                self._manage(minute, session, close)
-                return
-            self._flatten = False
+            if self.position or self.shadows:
+                # 이월 금지: 다른 날·다른 세션으로 넘어온 것은 바로 정리한다
+                self._tick(minute, session, close, day.isoformat())
+            holding = self.position is not None
+            if not holding:
+                self._flatten = False
             if not trading:
-                self.status = "휴장일"
+                if not holding:
+                    self.status = "휴장일"
                 return
-            self._roll_day(day)
+            if not holding:
+                self._roll_day(day)
             if not session:
-                self.status = "장외 (프리마켓 04:00 ET부터)"
+                if not holding:
+                    self.status = "장외 (프리마켓 04:00 ET부터)"
                 return
-            name = "프리마켓" if session == "pre" else "정규장"
-            self.status = f"{name} · 긴급정지" if self.halted else f"{name} · 대기"
-            if self._retry_at and now < self._retry_at:
-                return
-            for candidate in d2.CANDIDATE_MINUTES:
-                # 직전 봉이 들어올 시간을 주려고 후보 시각 15초 뒤부터 본다
-                due = (candidate * 60 + 15 <= minute * 60 + local.second
-                       and minute < candidate + self.entry_window_min)
-                if due and f"{day.isoformat()} {candidate}" not in self.evaluated:
-                    self._retry_at = None
-                    self._evaluate(candidate, day, close)
-                    break
+            if not holding:
+                name = "프리마켓" if session == "pre" else "정규장"
+                self.status = (f"{name} · 긴급정지" if self.halted
+                               else f"{name} · 대기")
+            # 보유 중에도 평가는 계속한다(계좌 진입은 막히고, 분석 기록은 쌓인다)
+            self._maybe_evaluate(now, local, day, minute, close)
+
+    def _maybe_evaluate(self, now, local, day, minute, close) -> None:
+        if self._retry_at and now < self._retry_at:
+            return
+        for candidate in d2.CANDIDATE_MINUTES:
+            # 직전 봉이 들어올 시간을 주려고 후보 시각 15초 뒤부터 본다
+            due = (candidate * 60 + 15 <= minute * 60 + local.second
+                   and minute < candidate + self.entry_window_min)
+            if due and f"{day.isoformat()} {candidate}" not in self.evaluated:
+                self._retry_at = None
+                self._evaluate(candidate, day, close)
+                break
 
     def run(self) -> None:
         self._running = True
         self._stop_event.clear()
-        self._log(f"DAILY 2% 모의매매 시작: {d2.VERSIONS[self.version]} · 기준 원금 "
+        self._log(f"DAILY 2% 모의매매 시작: {d2.VERSIONS[self.version]} · 조건 "
+                  f"{d2.PROFILES[self.profile]} · 기준 원금 "
                   f"{self.base_capital:,.2f} · 주문은 내지 않는다")
         while self._running:
             try:
@@ -469,21 +576,25 @@ class Daily2Engine:
     def _save_state(self) -> None:
         if not self.state_path:
             return
-        data = {"version": self.version, "mode": self.mode,
+        data = {"version": self.version, "profile": self.profile,
+                "mode": self.mode,
                 "base_capital": self.base_capital, "equity": self.equity,
                 "position": self.position, "trades": self.trades[-500:],
                 "daily": self.daily, "day": self.day,
-                "evaluated": self.evaluated, "halted": self.halted}
+                "evaluated": self.evaluated, "halted": self.halted,
+                "evals": self.evals, "shadows": self.shadows,
+                "signals": self.signals}
         try:
             tmp = f"{self.state_path}.tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=1)
+                json.dump(data, f, ensure_ascii=False)
             os.replace(tmp, self.state_path)
         except OSError as e:
             logger.warning("DAILY2 상태 저장 실패: %s", e)
 
     def restore_state(self) -> bool:
-        """이전 모의매매 기록을 이어 간다. 전략 버전이 다르면 새로 시작한다."""
+        """이전 기록을 이어 간다. 분석 기록(평가·신호 추적)은 늘 이어 가고,
+        모의 계좌는 전략·조건·기준 원금이 같을 때만 이어 간다."""
         if not self.state_path or not os.path.exists(self.state_path):
             return False
         try:
@@ -492,21 +603,116 @@ class Daily2Engine:
         except (OSError, ValueError) as e:
             logger.warning("DAILY2 상태 복원 실패: %s", e)
             return False
+        self.evals = list(data.get("evals") or [])
+        self.shadows = list(data.get("shadows") or [])
+        self.signals = list(data.get("signals") or [])
+        self.evaluated = list(data.get("evaluated") or [])
         if (data.get("version") != self.version
+                or data.get("profile", "strict") != self.profile
                 or float(data.get("base_capital") or 0) != self.base_capital):
-            self._log("전략 버전이나 기준 원금이 바뀌어 모의매매 기록을 새로 시작한다")
+            self._log("전략·조건·기준 원금이 바뀌어 모의 계좌를 새로 시작한다 "
+                      "(분석 기록은 이어 간다)")
             return False
         self.equity = float(data.get("equity") or self.base_capital)
         self.position = data.get("position") or None
+        if self.position:
+            self.position.setdefault("high", self.position["last"])
+            self.position.setdefault("low", self.position["last"])
         self.trades = list(data.get("trades") or [])
         self.daily = dict(data.get("daily") or {})
         self.day = data.get("day") or self.day
-        self.evaluated = list(data.get("evaluated") or [])
         self.halted = bool(data.get("halted"))
         self._log(f"모의매매 기록을 이어 간다: 자산 {self.equity:,.2f}, 거래 "
                   f"{len(self.trades)}회"
                   + (f", 보유 {self.position['ticker']}" if self.position else ""))
         return True
+
+    # ── 분석 ──────────────────────────────────────────────
+    def analysis(self) -> dict:
+        """프로필별 평가·신호·가상 추적 결과와 조건별 통과율."""
+        key = (len(self.evals), len(self.signals))
+        if self._analysis_cache and self._analysis_cache[0] == key:
+            return self._analysis_cache[1]
+        out = {}
+        for name, label in d2.PROFILES.items():
+            rows = [e[name] for e in self.evals if name in e]
+            funnel: dict[str, dict] = {}
+            for row in rows:
+                for check in row["checks"]:
+                    if check["name"] == "나머지 조건":
+                        continue
+                    count = funnel.setdefault(check["name"], {
+                        d2.PASS: 0, d2.FAIL: 0, d2.UNKNOWN: 0})
+                    count[check["state"]] += 1
+            done = [s for s in self.signals if s["profile"] == name]
+
+            def mean(field: str) -> float:
+                return (sum(s[field] for s in done) / len(done) * 100
+                        if done else 0.0)
+
+            total = 1.0
+            for s in done:
+                total *= 1 + s["ret"]
+            out[name] = {
+                "label": label, "evals": len(rows),
+                "signals": sum(1 for row in rows if row["ticker"]),
+                "tracked": len(done),
+                "tp": sum(1 for s in done if s["reason"] == "익절"),
+                "sl": sum(1 for s in done if s["reason"] == "손절"),
+                "end": sum(1 for s in done if s["reason"] == "세션 종료"),
+                "avg_ret": round(mean("ret"), 3),
+                "sum_ret": round((total - 1) * 100, 2),
+                "avg_mfe": round(mean("mfe"), 3),
+                "avg_mae": round(mean("mae"), 3),
+                "funnel": [{"name": check, "pass": c[d2.PASS],
+                            "fail": c[d2.FAIL], "unknown": c[d2.UNKNOWN]}
+                           for check, c in funnel.items()]}
+        self._analysis_cache = (key, out)
+        return out
+
+    def export_csv(self, kind: str) -> str:
+        """분석용 CSV. kind: evals(조건별 한 줄) | signals(신호 추적) | trades."""
+        buffer = io.StringIO()
+        writer = csv.writer(buffer, lineterminator="\n")
+
+        def clock(minute: int) -> str:
+            return f"{minute // 60:02d}:{minute % 60:02d}"
+
+        if kind == "evals":
+            writer.writerow(["날짜", "시각(ET)", "세션", "프로필", "국면", "신호",
+                             "조건", "결과", "값"])
+            for e in self.evals:
+                for name, label in d2.PROFILES.items():
+                    row = e.get(name)
+                    for check in (row or {}).get("checks", []):
+                        writer.writerow([e["date"], clock(e["minute"]),
+                                         e["session"], label, row["z"],
+                                         row["ticker"] or "", check["name"],
+                                         check["state"], check["detail"]])
+        elif kind == "signals":
+            writer.writerow(["프로필", "날짜", "시각(ET)", "세션", "종목", "진입가",
+                             "청산가", "순수익%", "사유", "최대상승%", "최대하락%"])
+            for s in self.signals:
+                writer.writerow([d2.PROFILES[s["profile"]], s["date"],
+                                 clock(s["minute"]), s["session"], s["ticker"],
+                                 f"{s['entry']:.4f}", f"{s['exit']:.4f}",
+                                 f"{s['ret'] * 100:.3f}", s["reason"],
+                                 f"{s['mfe'] * 100:.3f}", f"{s['mae'] * 100:.3f}"])
+        elif kind == "trades":
+            writer.writerow(["날짜", "종목", "수량", "진입가", "청산가", "순수익%",
+                             "계좌수익%", "손익", "비중", "사유", "세션",
+                             "최대상승%", "최대하락%", "신호ID"])
+            for t in self.trades:
+                writer.writerow([t["date"], t["ticker"], t["qty"], t["entry"],
+                                 t["exit"], f"{t['ret'] * 100:.3f}",
+                                 f"{t['account_ret'] * 100:.3f}",
+                                 f"{t['pnl']:.2f}", t["weight"], t["reason"],
+                                 t["session"],
+                                 f"{t.get('mfe', 0) * 100:.3f}",
+                                 f"{t.get('mae', 0) * 100:.3f}", t["signal_id"]])
+        else:
+            raise ValueError(f"내보낼 종류를 알 수 없다: {kind}")
+        return "﻿" + buffer.getvalue()       # 엑셀이 한글을 읽게 BOM을 붙인다
 
     # ── 화면 표시 ─────────────────────────────────────────
     def next_candidate(self) -> str:
@@ -536,9 +742,20 @@ class Daily2Engine:
         pos = dict(self.position) if self.position else None
         if pos:
             pos["unrealized"] = (pos["last"] / pos["conv"] - 1) * 100
+        last = self.last_eval
+        other = None
+        if last and last.get("profiles"):
+            name = next(p for p in d2.PROFILES if p != self.profile)
+            row = last["profiles"][name]
+            failed = [c["name"] for c in row["checks"] if c["state"] != d2.PASS]
+            other = (f"{d2.PROFILES[name]}: "
+                     + (f"신호 {row['ticker']}" if row["ticker"]
+                        else "신호 없음 — " + ", ".join(failed[:3])))
         return {
             "mode": self.mode, "version": self.version,
             "version_label": d2.VERSIONS[self.version],
+            "profile": self.profile, "profile_label": d2.PROFILES[self.profile],
+            "strategy_id": self.strategy_id,
             "running": self._running, "halted": self.halted,
             "status": self.status, "et": et_now(self.utc_clock()).strftime(
                 "%m/%d %H:%M ET"),
@@ -549,7 +766,13 @@ class Daily2Engine:
             "wins": wins, "targets": sum(1 for t in self.trades
                                          if t["reason"] == "익절"),
             "position": pos, "next": self.next_candidate(),
-            "last_eval": self.last_eval,
+            "last_eval": ({k: v for k, v in last.items()
+                           if k not in ("raw", "profiles")} if last else None),
+            "other": other,
+            "tracking": [f"{d2.PROFILES[s['profile']]} {s['ticker']} "
+                         f"{(s['last'] / s['conv'] - 1) * 100:+.2f}%"
+                         for s in self.shadows],
+            "analysis": self.analysis(),
             "recent": [f"{t['date']} {t['ticker']} {t['qty']}주 {t['reason']} "
                        f"{t['ret'] * 100:+.2f}% (계좌 {t['account_ret'] * 100:+.2f}%)"
                        for t in self.trades[-10:]][::-1],

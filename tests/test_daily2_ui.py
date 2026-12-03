@@ -4,6 +4,7 @@ import json
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -77,6 +78,13 @@ class Daily2UiTest(unittest.TestCase):
     def test_live_mode_and_bad_input_are_refused(self):
         self.assertIn("잠겨", self.state.daily2_start(mode="LIVE")["error"])
         self.assertIn("전략 버전", self.state.daily2_start("STR-X")["error"])
+        self.assertIn("조건 프로필",
+                      self.state.daily2_start(profile="wild")["error"])
+        # 기준 원금에는 기본값이 없다 — 직접 넣어야 시작된다
+        for capital in ("", "  ", None):
+            self.assertIn("직접 입력",
+                          self.state.daily2_start(capital=capital)["error"])
+        self.assertIn("기준 원금", self.state.daily2_start(capital="0")["error"])
         self.assertIn("숫자가 아니다",
                       self.state.daily2_start(capital="abc")["error"])
         self.assertIsNone(self.state.daily2)
@@ -84,12 +92,12 @@ class Daily2UiTest(unittest.TestCase):
     def test_real_account_mode_still_only_paper_trades(self):
         state = make_state(self.tmp, mode="real")
         self.addCleanup(shut_down, state)
-        self.assertEqual(state.daily2_start(), {"ok": True})     # YES가 필요 없다
+        self.assertEqual(state.daily2_start(capital="3000"), {"ok": True})  # YES 불필요
         self.assertEqual(state.daily2.mode, "PAPER")
 
     def test_actions(self):
         self.assertIn("실행 중이 아니다", self.state.daily2_action("halt")["error"])
-        self.state.daily2_start()
+        self.state.daily2_start(capital="3000")
         self.assertEqual(self.state.daily2_action("halt"), {"ok": True})
         self.assertTrue(self.state.daily2.halted)
         self.assertTrue(self.state.status()["daily2"]["halted"])
@@ -106,25 +114,65 @@ class Daily2UiTest(unittest.TestCase):
             "[daily2]\ngap_open = first\nholidays = 2026-12-09\n"
             "early_closes = 2026-12-31, 2027-07-02\n"))
         self.addCleanup(shut_down, state)
-        state.daily2_start()
+        state.daily2_start(capital="3000")
         engine = state.daily2
         self.assertEqual(engine.gap_open, "first")
         self.assertEqual(len(engine.holidays), 1)
         self.assertEqual(len(engine.early_closes), 2)
         bad = make_state(self.tmp, extra="[daily2]\nholidays = 12/09\n")
-        self.assertIn("날짜 형식", bad.daily2_start()["error"])
+        self.assertIn("날짜 형식", bad.daily2_start(capital="1")["error"])
         bad = make_state(self.tmp, extra="[daily2]\ngap_open = maybe\n")
-        self.assertIn("gap_open", bad.daily2_start()["error"])
+        self.assertIn("gap_open", bad.daily2_start(capital="1")["error"])
 
     def test_paper_record_is_kept_next_to_the_config(self):
-        self.state.daily2_start()
+        self.state.daily2_start(capital="3000")
         self.state.daily2.halt(True)                 # 상태를 한 번 저장하게 한다
         saved = json.loads(Path(self.tmp, "autotrader_state_daily2.json")
                            .read_text(encoding="utf-8"))
         self.assertEqual((saved["mode"], saved["halted"]), ("PAPER", True))
 
+    def test_profile_is_passed_to_the_engine(self):
+        self.state.daily2_start("STR-V5A", "3000", profile="adventure")
+        engine = self.state.daily2
+        self.assertEqual((engine.profile, engine.strategy_id),
+                         ("adventure", "STR-V5A-ADV"))
+        d = self.state.status()["daily2"]
+        self.assertEqual(d["profile_label"], "모험적")
+        self.assertEqual(set(d["analysis"]), {"strict", "adventure"})
+
+    def test_split_trading_and_break_even_watch_keep_working_alongside(self):
+        """DAILY 2%를 켜도 지정가 분할 매매와 본전 감시는 그대로 동작한다."""
+        FakeClient.top_stocks = lambda self, criteria="volume", limit=10: []
+        self.addCleanup(lambda: delattr(FakeClient, "top_stocks"))
+        self.state.daily2_start(capital="3000")
+        # 지정가 분할 매매
+        self.assertEqual(self.state.split_start(
+            code="SOXL", price="50", budget="1000", sell_start="52"),
+            {"ok": True})
+        self.addCleanup(lambda: [e.stop() for e in
+                                 self.state.splitters.values()])
+        job = self.state.status()["split"]["jobs"][0]
+        self.assertEqual((job["code"], job["status"], job["market"]),
+                         ("SOXL", "진행", "us"))
+        # 본전 감시 (AI 단타 엔진의 보유 종목 관리)
+        self.assertEqual(self.state.start(market="us", target_pct="2",
+                                          max_positions="2", cash="1000"),
+                         {"ok": True})
+        self.addCleanup(self.state.trader.stop)
+        self.assertEqual(self.state.adopt("NVDA", "watch"), {"ok": True})
+        self.assertIn(("NVDA", "watch"), self.state.trader._requests)
+        # 분할 매매 중인 종목은 여전히 AI 단타 쪽에서 건드리지 못한다
+        self.assertIn("분할 매매 중", self.state.adopt("SOXL", "sell")["error"])
+        status = self.state.status()
+        self.assertTrue(status["daily2"]["running"])
+        self.assertTrue(status["running"])
+        self.assertEqual(FakeClient.orders, [])
+
     def test_page_has_the_panel(self):
+        self.assertNotIn('value="4900"', PAGE)       # 기준 원금 기본값은 없다
         for needle in ('id="d2Version"', 'id="d2Checks"', 'id="d2Gate"',
+                       'id="d2Profile"', 'id="d2Analysis"', 'id="d2Funnel"',
+                       'placeholder="직접 입력"', "/api/daily2/export?kind=evals",
                        "모의매매 전용", "/api/daily2/start", "DAILY 2% 전략"):
             self.assertIn(needle, PAGE)
 
@@ -151,6 +199,14 @@ class Daily2UiTest(unittest.TestCase):
         with urllib.request.urlopen(base + "/api/status", timeout=5) as resp:
             status = json.loads(resp.read().decode("utf-8"))
         self.assertTrue(status["daily2"]["halted"])
+        with urllib.request.urlopen(base + "/api/daily2/export?kind=signals",
+                                    timeout=5) as resp:
+            self.assertIn("text/csv", resp.headers["Content-Type"])
+            self.assertIn("프로필,날짜", resp.read().decode("utf-8-sig"))
+        with self.assertRaises(urllib.error.HTTPError) as bad:
+            urllib.request.urlopen(base + "/api/daily2/export?kind=nope",
+                                   timeout=5)
+        self.assertEqual(bad.exception.code, 400)
 
 
 class DailyBarsTest(unittest.TestCase):

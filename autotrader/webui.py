@@ -19,6 +19,7 @@ from .analysis import ClaudeAnalyst, ClaudeCodeAnalyst
 from .kiwoom_rest import (
     KiwoomRestClient, KiwoomRestError, _read_parser, load_config,
 )
+from .daily2 import PROFILES as DAILY2_PROFILES
 from .daily2 import VERSIONS as DAILY2_VERSIONS
 from .daily2_engine import LIVE_LOCK, Daily2Engine
 from .scalper import ScalpConfig, Scalper
@@ -499,8 +500,9 @@ class AppState:
                 "holidays": dates("holidays"),
                 "early_closes": dates("early_closes")}
 
-    def daily2_start(self, version: str = "STR-V5A", capital="4900",
-                     mode: str = "PAPER", **_ignored) -> dict:
+    def daily2_start(self, version: str = "STR-V5A", capital="",
+                     mode: str = "PAPER", profile: str = "strict",
+                     **_ignored) -> dict:
         with self.lock:
             if self.daily2 and self.daily2_thread and self.daily2_thread.is_alive():
                 return {"error": "DAILY 2% 모의매매가 이미 실행 중이다."}
@@ -508,10 +510,15 @@ class AppState:
                 return {"error": LIVE_LOCK}
             if version not in DAILY2_VERSIONS:
                 return {"error": "전략 버전을 골라야 한다."}
+            if profile not in DAILY2_PROFILES:
+                return {"error": "조건 프로필을 골라야 한다."}
+            if str(capital or "").strip() == "":
+                return {"error": "기준 원금을 직접 입력해야 한다."}
             try:
                 base = Path(self.config_path).resolve()
                 engine = Daily2Engine(
                     api=self._client("us"), version=version, mode="PAPER",
+                    profile=profile,
                     base_capital=_parse_float(capital, "기준 원금"),
                     state_path=str(base.with_name("autotrader_state_daily2.json")),
                     journal_path=str(base.with_name(
@@ -540,6 +547,12 @@ class AppState:
         else:
             return {"error": f"알 수 없는 요청: {action}"}
         return {"ok": True}
+
+    def daily2_export(self, kind: str) -> str | None:
+        """분석용 CSV 본문. 엔진이 없으면 None."""
+        if self.daily2 is None:
+            return None
+        return self.daily2.export_csv(kind)
 
     def daily2_status(self) -> dict:
         engine = self.daily2
@@ -792,7 +805,8 @@ th{color:var(--dim);font-weight:400} td:first-child,th:first-child{text-align:le
 <div class="panel"><h2>DAILY 2% 전략 <span class="badge mock">모의매매 전용</span> <span class="fixed">(SOXL·SOXS · 증권사에 주문을 내지 않고 장부에만 적습니다 · 실거래는 검증·승인 전 잠금)</span></h2>
   <div class="row">
     <span><label>전략</label><br><select id="d2Version"><option value="STR-V5A">V5-A (ATR 가변 비중)</option><option value="STR-V4A">V4-A (고정 100%)</option></select></span>
-    <span><label>기준 원금 ($)</label><br><input id="d2Capital" value="4900" size="7" title="모의 계좌의 시작 금액입니다. 실제 잔고와는 무관합니다"></span>
+    <span><label>조건</label><br><select id="d2Profile" title="문서 기준: 문서의 조건 그대로(신호가 드뭅니다). 모험적: 조건을 풀어 신호를 늘립니다 - 국면은 MA5와 MA20만 비교, SOXX 방향 4개 중 3개, 5종목 중 2개 동조, 갭 조건 없음, RSI 45~80, 10:00·10:15 후보도 평가. 연구로 검증된 조건이 아니며 결과는 따로 기록됩니다"><option value="strict">문서 기준</option><option value="adventure">모험적</option></select></span>
+    <span><label>기준 원금 ($)</label><br><input id="d2Capital" size="7" placeholder="직접 입력" title="모의 계좌의 시작 금액을 직접 넣습니다. 실제 잔고와는 무관합니다"></span>
     <button id="d2StartBtn" onclick="d2Start()">모의매매 시작</button>
     <button id="d2HaltBtn" onclick="d2Act(d2Halted?'resume':'halt')" title="새 진입만 막습니다. 보유 중인 모의 포지션의 익절·손절 감시는 계속됩니다">긴급정지</button>
     <button onclick="d2Act('flatten')" title="보유 중인 모의 포지션을 지금 가격에 정리합니다">전량 청산</button>
@@ -802,6 +816,13 @@ th{color:var(--dim);font-weight:400} td:first-child,th:first-child{text-align:le
   <div id="d2Status">시작 전입니다. 후보 시각(미국 동부 06:45·07:30·10:45·11:30·12:30·13:30·14:30·15:15)에 조건을 평가합니다.</div>
   <table><thead><tr><th>조건</th><th>결과</th><th>값</th></tr></thead>
   <tbody id="d2Checks"><tr><td colspan="3">아직 평가 전입니다.</td></tr></tbody></table>
+  <h2 style="margin-top:12px">조건 분석 <span class="fixed">(두 조건을 매번 함께 평가하고, 신호가 나오면 모의 계좌와 별개로 결과를 따라가 적습니다 ·
+    <a href="/api/daily2/export?kind=evals" style="color:var(--acc)">조건 평가 CSV</a> ·
+    <a href="/api/daily2/export?kind=signals" style="color:var(--acc)">신호 추적 CSV</a> ·
+    <a href="/api/daily2/export?kind=trades" style="color:var(--acc)">모의 거래 CSV</a>)</span></h2>
+  <table><thead><tr><th>조건</th><th>평가</th><th>신호</th><th>추적 완료</th><th>익절/손절/종료</th><th>평균 순수익</th><th>누적</th><th title="보유 중 가장 많이 올랐던 폭과 가장 많이 내렸던 폭의 평균">평균 최대상승/하락</th></tr></thead>
+  <tbody id="d2Analysis"><tr><td colspan="8">아직 기록이 없습니다.</td></tr></tbody></table>
+  <div class="fixed" id="d2Funnel"></div>
   <div class="fixed" id="d2Gate"></div>
   <ul id="d2Log"></ul>
 </div>
@@ -900,7 +921,7 @@ function spJobHtml(j){
 }
 let d2Halted=false;
 async function d2Start(){
-  const r=await api("/api/daily2/start",{version:$("d2Version").value,capital:$("d2Capital").value.trim()});
+  const r=await api("/api/daily2/start",{version:$("d2Version").value,profile:$("d2Profile").value,capital:$("d2Capital").value.trim()});
   $("d2Msg").textContent=r.error||"DAILY 2% 모의매매를 시작했습니다 - 증권사 주문은 내지 않습니다";
 }
 async function d2Act(action){
@@ -915,19 +936,27 @@ function d2Render(d){
   $("d2HaltBtn").className=d2Halted?"paused":"";
   if(d.version===undefined){$("d2Gate").textContent=d.live_lock||"";return;}
   const tone=v=>v>=0?"pos":"neg",pct=v=>(v>=0?"+":"")+Number(v).toFixed(2)+"%";
-  let h="<b>"+esc(d.version_label)+"</b> · "+(d.running?esc(d.status):"중지됨")+" · "+esc(d.et)+" · 다음 후보 "+esc(d.next)+
+  let h="<b>"+esc(d.version_label)+"</b> · 조건 <b>"+esc(d.profile_label)+"</b> · "+(d.running?esc(d.status):"중지됨")+" · "+esc(d.et)+" · 다음 후보 "+esc(d.next)+
     "<br>모의 자산 $"+fmt(d.equity)+" (누적 <span class='"+tone(d.total_ret)+"'>"+pct(d.total_ret)+"</span>) · 오늘 <span class='"+tone(d.day_ret)+"'>"+pct(d.day_ret)+
     "</span> ("+d.day_trades+"회) · 거래 "+d.trades+"회 (익절 "+d.targets+", 수익 "+d.wins+")";
   const p=d.position;
   if(p)h+="<br>보유 <b>"+esc(p.ticker)+"</b> "+p.qty+"주 @"+fmt(p.entry)+" · 현재 "+fmt(p.last)+" (<span class='"+tone(p.unrealized)+"'>"+pct(p.unrealized)+
     "</span>) · 익절 "+fmt(p.tp)+" / 손절 "+fmt(p.sl)+" · 비중 "+Math.round(p.weight*100)+"%";
   const e=d.last_eval;
-  if(e)h+="<br>최근 판단 "+esc(e.label)+": "+esc(e.reason||"-");
+  if(e)h+="<br>최근 판단 "+esc(e.label)+": "+esc(e.reason||"-")+(d.other?" · 참고 "+esc(d.other):"");
+  if(d.tracking&&d.tracking.length)h+="<br>신호 추적 중: "+d.tracking.map(esc).join(" · ");
   if(d.last_error)h+="<br><span class='neg'>"+esc(d.last_error)+"</span>";
   $("d2Status").innerHTML=h;
   $("d2Checks").innerHTML=(e&&e.checks&&e.checks.length)?e.checks.map(c=>"<tr><td>"+esc(c.name)+"</td><td class='"+
     (c.state==="통과"?"pos":c.state==="실패"?"neg":"")+"'>"+esc(c.state)+"</td><td>"+esc(c.detail)+"</td></tr>").join("")
     :"<tr><td colspan='3'>아직 평가 전입니다.</td></tr>";
+  const a=d.analysis||{},names=Object.keys(a);
+  $("d2Analysis").innerHTML=names.length?names.map(k=>{const x=a[k];return "<tr><td>"+esc(x.label)+(k===d.profile?" (사용 중)":"")+"</td><td>"+x.evals+"</td><td>"+x.signals+
+    "</td><td>"+x.tracked+"</td><td>"+x.tp+" / "+x.sl+" / "+x.end+"</td><td class='"+tone(x.avg_ret)+"'>"+(x.tracked?pct(x.avg_ret):"-")+
+    "</td><td class='"+tone(x.sum_ret)+"'>"+(x.tracked?pct(x.sum_ret):"-")+"</td><td>"+(x.tracked?pct(x.avg_mfe)+" / "+pct(x.avg_mae):"-")+"</td></tr>";}).join("")
+    :"<tr><td colspan='8'>아직 기록이 없습니다.</td></tr>";
+  $("d2Funnel").innerHTML=names.map(k=>"<b>"+esc(a[k].label)+" 조건별 통과</b>: "+(a[k].funnel.length?a[k].funnel.map(f=>esc(f.name)+" "+f.pass+"/"+(f.pass+f.fail+f.unknown)+
+    (f.unknown?" (미확인 "+f.unknown+")":"")).join(" · "):"기록 없음")).join("<br>");
   const g=d.gate||[];
   $("d2Gate").textContent="실거래 잠금 · 승인 게이트(제안 기준): "+g.map(x=>x.name+" "+x.state+(x.detail?"("+x.detail+")":"")).join(" · ");
   $("d2Log").innerHTML=[...(d.recent||[]),...((d.events||[]).slice().reverse())].slice(0,12).map(x=>"<li>"+esc(x)+"</li>").join("");
@@ -1055,6 +1084,25 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/":
             self._send(PAGE.encode("utf-8"), content_type="text/html")
+        elif self.path.split("?")[0] == "/api/daily2/export":
+            kind = next((part[5:] for part in self.path.partition("?")[2].split("&")
+                         if part.startswith("kind=")), "evals")
+            try:
+                text = self.state.daily2_export(kind)
+            except ValueError as e:
+                self._send({"error": str(e)}, 400)
+                return
+            if text is None:
+                self._send({"error": "DAILY 2% 모의매매를 먼저 시작해야 한다."}, 404)
+                return
+            data = text.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition",
+                             f'attachment; filename="daily2_{kind}.csv"')
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
         elif self.path.split("?")[0] == "/api/status":
             query = self.path.partition("?")[2]
             market = next((part[7:] for part in query.split("&")
