@@ -300,10 +300,161 @@ def explain(z: int, features: dict, etf: dict | None) -> list[dict]:
     return checks
 
 
+# ── 모험적 조건 (문서 기준과 다른 별도 버전) ───────────────
+# 문서 기준은 조건이 여러 겹이라 신호가 드물다. 분석할 표본을 늘리려고 조건을
+# 푼 것이 '모험적' 프로필이다. 연구로 검증된 조건이 아니므로 결과는 문서 기준과
+# 섞지 않고 따로 적는다(전략 버전에 -ADV가 붙는다).
+PROFILES = {"strict": "문서 기준", "adventure": "모험적"}
+ADV_RSI = (45.0, 80.0)
+ADV_MIN_DAILY = 20
+
+
+def regime_adventure(closes: list[float]) -> int:
+    """모험적 국면: MA5가 MA20 위면 상승, 아래면 하락 (정배열·기울기는 보지 않는다)."""
+    if len(closes) < ADV_MIN_DAILY:
+        return 0
+    return sign(sum(closes[-5:]) / 5 - sum(closes[-20:]) / 20)
+
+
+def loose_features(bars: list[dict], minute: int, prior_close: float | None,
+                   close: int = REG_CLOSE) -> dict | None:
+    """계산되는 것만 채운 특징. 직전 봉(m-5)이 없으면 None, 못 구한 항목은 None.
+
+    방향은 시간축별로 따로 구하고, 갭은 프리마켓 첫 봉의 시가로 본다.
+    """
+    session = session_of(minute, close)
+    if not session:
+        return None
+    done = _upto(bars, minute)
+    by_minute = {b["m"]: b["c"] for b in done}
+    last = by_minute.get(minute - BAR)
+    if last is None:
+        return None
+    directions = []
+    for span in TREND_SPANS:
+        past = by_minute.get(minute - BAR - span)
+        directions.append(None if past is None else sign(last - past))
+    start = PRE_OPEN if session == "pre" else REG_OPEN
+    average = vwap([b for b in done if start <= b["m"]])
+    pre = [b for b in bars if PRE_OPEN <= b["m"] < REG_OPEN]
+    gap = (sign(pre[0]["o"] - prior_close)
+           if pre and prior_close and prior_close > 0 else None)
+    return {"trends": directions, "gap": gap,
+            "vw": None if average is None else sign(last - average)}
+
+
+def etf_state_loose(bars: list[dict], minute: int,
+                    close: int = REG_CLOSE) -> dict | None:
+    """ETF 상태(모험적): 세션 봉이 15개가 안 되면 그날 프리마켓 봉까지 이어서
+    RSI·ATR을 구한다 — 정규장 10:00·10:15 후보도 평가할 수 있게 된다."""
+    session = session_of(minute, close)
+    if not session:
+        return None
+    done = _upto(bars, minute)
+    start = PRE_OPEN if session == "pre" else REG_OPEN
+    in_session = [b for b in done if start <= b["m"]]
+    if not in_session or in_session[-1]["m"] != minute - BAR:
+        return None
+    series = in_session if len(in_session) >= 15 else done
+    average = vwap(in_session)
+    rsi = wilder_rsi([b["c"] for b in series])
+    atr = wilder_atr(series)
+    if average is None or rsi is None or atr is None:
+        return None
+    return {"close": in_session[-1]["c"], "vwap": average, "rsi": rsi, "atr": atr}
+
+
+def _adventure_parts(z: int, features: dict, etf: dict | None) -> list[tuple]:
+    """(조건 이름, 통과 여부 또는 None(미확인), 값) 목록."""
+    label = {1: "상승(MA5 > MA20)", -1: "하락(MA5 < MA20)", 0: "판단 불가"}[z]
+    parts = [("SOXX 국면(모험적)", bool(z) if z else None, label)]
+    if z == 0:
+        return parts
+    soxx, qqq = features.get("SOXX"), features.get("QQQ")
+    if soxx is None:
+        parts.append(("SOXX 방향(15분 포함 3개 이상)", None, "직전 봉이 없다"))
+    else:
+        agree = sum(1 for x in soxx["trends"] if x == z)
+        text = "/".join("?" if x is None else f"{x:+d}" for x in soxx["trends"])
+        parts.append(("SOXX 방향(15분 포함 3개 이상)",
+                      soxx["trends"][0] == z and agree >= 3, text))
+    same = [k for k in FEATURE_TICKERS
+            if features.get(k) and features[k]["trends"][0] == z]
+    seen = [k for k in FEATURE_TICKERS
+            if features.get(k) and features[k]["trends"][0] is not None]
+    parts.append(("5종목 중 2개 이상 동조(15분)",
+                  True if len(same) >= 2 else
+                  None if len(seen) < len(FEATURE_TICKERS) else False,
+                  f"{len(same)}개: {', '.join(same) or '-'}"))
+    values = [None if f is None else f["vw"] for f in (soxx, qqq)]
+    parts.append(("SOXX·QQQ VWAP 방향",
+                  None if None in values else all(v == z for v in values),
+                  "/".join("?" if v is None else f"{v:+d}" for v in values)))
+    if etf is None:
+        parts.append(("ETF 종가 > VWAP", None, "ETF 봉이 모자라다"))
+        parts.append((f"ETF RSI {ADV_RSI[0]:.0f}~{ADV_RSI[1]:.0f}", None, "-"))
+    else:
+        parts.append(("ETF 종가 > VWAP", etf["close"] > etf["vwap"],
+                      f"{etf['close']:.2f} / {etf['vwap']:.2f}"))
+        parts.append((f"ETF RSI {ADV_RSI[0]:.0f}~{ADV_RSI[1]:.0f}",
+                      ADV_RSI[0] <= etf["rsi"] <= ADV_RSI[1], f"{etf['rsi']:.1f}"))
+    return parts
+
+
+def signal_adventure(z: int, features: dict, etf: dict | None) -> str | None:
+    """모험적 진입 조건: 모든 항목이 통과여야 한다(미확인은 진입하지 않는다)."""
+    parts = _adventure_parts(z, features, etf)
+    if z == 0 or any(ok is not True for _name, ok, _value in parts):
+        return None
+    return "SOXL" if z == 1 else "SOXS"
+
+
+def explain_adventure(z: int, features: dict, etf: dict | None) -> list[dict]:
+    return [{"name": name,
+             "state": UNKNOWN if ok is None else PASS if ok else FAIL,
+             "detail": value}
+            for name, ok, value in _adventure_parts(z, features, etf)]
+
+
+def decide(profile: str, closes: list[float], bars: dict, minute: int,
+           prior_closes: dict, close: int = REG_CLOSE,
+           gap_open: str = "exact") -> dict:
+    """한 프로필의 판단: {"z", "ticker", "checks", "etf_code", "etf"}.
+
+    bars: 종목 → 그날 5분봉. prior_closes: 종목 → 전일 종가.
+    """
+    strict = profile == "strict"
+    if strict and len(closes) < MIN_DAILY_BARS:
+        return {"z": 0, "ticker": None, "etf_code": None, "etf": None,
+                "checks": [{"name": "SOXX 국면", "state": UNKNOWN,
+                            "detail": f"일봉 {len(closes)}개 — 55개가 필요하다"}]}
+    z = regime(closes) if strict else regime_adventure(closes)
+    etf_code = {1: "SOXL", -1: "SOXS"}.get(z)
+    features = {}
+    for code in FEATURE_TICKERS:
+        rows = bars.get(code) or []
+        features[code] = (
+            ticker_features(rows, minute, prior_closes.get(code), close, gap_open)
+            if strict else
+            loose_features(rows, minute, prior_closes.get(code), close))
+    etf = None
+    if etf_code:
+        rows = bars.get(etf_code) or []
+        etf = (etf_state(rows, minute, close) if strict
+               else etf_state_loose(rows, minute, close))
+    if strict:
+        ticker, checks = signal(z, features, etf), explain(z, features, etf)
+    else:
+        ticker = signal_adventure(z, features, etf)
+        checks = explain_adventure(z, features, etf)
+    return {"z": z, "ticker": ticker, "checks": checks, "etf_code": etf_code,
+            "etf": etf}
+
+
 # ── 비중·수량·청산 기준 ───────────────────────────────────
 def weight(atr: float, prior_close: float, version: str) -> float:
     """계좌 대비 투입 비중. V5-A는 ATR/가격이 클수록 줄인다(최소 25%)."""
-    if version == "STR-V4A":
+    if version.startswith("STR-V4A"):
         return 1.0
     if prior_close <= 0 or atr < 0:
         raise ValueError("invalid ATR/price")

@@ -100,6 +100,7 @@ class FakeAPI:
 def make(api=None, minute=645, second=20, **kw):
     api = api or FakeAPI(minute)
     clock = {"now": utc(minute, second)}
+    kw.setdefault("base_capital", 4900.0)
     engine = Daily2Engine(api=api, utc_clock=lambda: clock["now"], **kw)
     engine._clock = clock
     return engine, api
@@ -166,7 +167,7 @@ class EntryTest(unittest.TestCase):
                             for c in engine.last_eval["checks"]))
         self.assertEqual(len(engine.last_eval["signal_id"]), 16)
         self.assertEqual(sorted({c for c, _ in api.minute_calls}),
-                         sorted(d2.FEATURE_TICKERS + ("SOXL",)))
+                         sorted(d2.TICKERS))
         self.assertTrue(all(scope == 5 for _, scope in api.minute_calls))
 
     def test_bearish_regime_trades_the_inverse_etf(self):
@@ -181,12 +182,16 @@ class EntryTest(unittest.TestCase):
         self.assertEqual(engine.position["qty"],
                          d2.order_qty(4900, 4900, 1.0, 50.6 * 1.001))
 
-    def test_sideways_regime_skips_the_minute_data(self):
+    def test_sideways_regime_trades_nothing_but_is_still_recorded(self):
         engine, api = make(FakeAPI(645, regime=0))
         engine.step()
         self.assertIsNone(engine.position)
-        self.assertEqual(api.minute_calls, [])
-        self.assertIn("횡보", engine.last_eval["reason"])
+        self.assertEqual(engine.last_eval["checks"][0]["detail"], "횡보")
+        self.assertEqual(sorted({c for c, _ in api.minute_calls}),
+                         sorted(d2.TICKERS))                 # 분석용으로 7종목 모두
+        self.assertEqual(len(engine.evals), 1)
+        self.assertEqual(set(engine.evals[0]) - {"date", "minute", "session"},
+                         {"strict", "adventure"})
 
     def test_waits_fifteen_seconds_for_the_last_bar(self):
         engine, api = make(second=5)
@@ -437,9 +442,12 @@ class ControlTest(unittest.TestCase):
         with self.assertRaisesRegex(PermissionError, "잠겨"):
             Daily2Engine(api=FakeAPI(), mode="LIVE")
         with self.assertRaises(ValueError):
-            Daily2Engine(api=FakeAPI(), version="STR-V9")
+            Daily2Engine(api=FakeAPI(), base_capital=1000, version="STR-V9")
+        for capital in (None, 0, -5):                   # 기준 원금은 직접 넣어야 한다
+            with self.assertRaisesRegex(ValueError, "기준 원금"):
+                Daily2Engine(api=FakeAPI(), base_capital=capital)
         with self.assertRaises(ValueError):
-            Daily2Engine(api=FakeAPI(), base_capital=0)
+            Daily2Engine(api=FakeAPI(), base_capital=1000, profile="wild")
 
     def test_state_and_journal_survive_a_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -457,7 +465,8 @@ class ControlTest(unittest.TestCase):
             self.assertEqual(again.trades[-1]["reason"], "익절")
             with open(journal, encoding="utf-8") as f:
                 kinds = [json.loads(line)["kind"] for line in f]
-            self.assertEqual(kinds, ["signal", "entry", "exit"])
+            self.assertEqual(kinds[:3], ["signal", "entry", "exit"])
+            self.assertEqual(kinds[3:], ["signal_outcome"] * 2)   # 두 조건의 신호 추적
             other, _ = make(api, version="STR-V4A", state_path=state)
             self.assertFalse(other.restore_state())              # 버전이 다르면 새로
             self.assertEqual(other.equity, 4900.0)
@@ -481,6 +490,200 @@ class ControlTest(unittest.TestCase):
         at(engine, 645, day=DAY + dt.timedelta(days=1))
         at(engine, 645, day=DAY + dt.timedelta(days=2))
         self.assertEqual(engine.daily, {"2026-12-01": 0.0, "2026-12-02": 0.0})
+
+
+class AdventureRuleTest(unittest.TestCase):
+    """모험적 조건: 문서 기준보다 느슨하다 — 별도 버전으로 기록한다."""
+
+    def loose(self, z=1, **override):
+        base = {k: {"trends": [z, z, z, z], "gap": z, "vw": z}
+                for k in d2.FEATURE_TICKERS}
+        base.update(override)
+        return base
+
+    ETF = {"close": 50.0, "vwap": 49.5, "rsi": 60.0, "atr": 0.3}
+
+    def test_regime_only_compares_ma5_with_ma20(self):
+        mixed = [100.0 + i for i in range(55)] + [120.0] * 5     # 정배열은 아니다
+        self.assertEqual(d2.regime(mixed), 0)
+        self.assertEqual(d2.regime_adventure(mixed), -1)         # MA5 < MA20
+        self.assertEqual(d2.regime_adventure([100.0 + i for i in range(30)]), 1)
+        self.assertEqual(d2.regime_adventure([100.0] * 30), 0)
+        self.assertEqual(d2.regime_adventure([1.0, 2.0]), 0)
+
+    def test_all_conditions(self):
+        self.assertEqual(d2.signal_adventure(1, self.loose(1), self.ETF), "SOXL")
+        self.assertEqual(d2.signal_adventure(-1, self.loose(-1), self.ETF), "SOXS")
+        self.assertIsNone(d2.signal_adventure(0, self.loose(1), self.ETF))
+
+    def test_three_of_four_soxx_timeframes_with_the_shortest_required(self):
+        ok = {"trends": [1, 1, -1, 1], "gap": 1, "vw": 1}
+        self.assertEqual(d2.signal_adventure(1, self.loose(SOXX=ok), self.ETF),
+                         "SOXL")
+        self.assertIsNone(d2.signal(1, self.loose(SOXX=ok), self.ETF))  # 문서 기준은 거부
+        short = {"trends": [-1, 1, 1, 1], "gap": 1, "vw": 1}
+        self.assertIsNone(d2.signal_adventure(1, self.loose(SOXX=short), self.ETF))
+        two = {"trends": [1, 1, None, -1], "gap": 1, "vw": 1}
+        self.assertIsNone(d2.signal_adventure(1, self.loose(SOXX=two), self.ETF))
+
+    def test_two_of_five_agreeing_is_enough_and_gap_is_ignored(self):
+        off = {"trends": [-1, 1, 1, 1], "gap": -1, "vw": -1}
+        f = self.loose(NVDA=off, AMD=off, AVGO=off)
+        self.assertEqual(d2.signal_adventure(1, f, self.ETF), "SOXL")
+        gapless = dict(self.loose()["QQQ"], gap=None)
+        self.assertEqual(d2.signal_adventure(1, self.loose(QQQ=gapless), self.ETF),
+                         "SOXL")
+        self.assertIsNone(d2.signal_adventure(1, self.loose(QQQ=off), self.ETF))
+
+    def test_missing_data_is_unknown_and_never_a_signal(self):
+        f = self.loose(QQQ=None)
+        self.assertIsNone(d2.signal_adventure(1, f, self.ETF))
+        states = {c["name"]: c["state"]
+                  for c in d2.explain_adventure(1, f, self.ETF)}
+        self.assertEqual(states["SOXX·QQQ VWAP 방향"], d2.UNKNOWN)
+        self.assertIsNone(d2.signal_adventure(1, self.loose(), None))
+
+    def test_wider_rsi_band(self):
+        for rsi, expected in ((45.0, "SOXL"), (80.0, "SOXL"), (44.9, None),
+                              (80.1, None)):
+            self.assertEqual(
+                d2.signal_adventure(1, self.loose(), dict(self.ETF, rsi=rsi)),
+                expected)
+
+    def test_ten_o_clock_uses_premarket_bars_for_rsi(self):
+        rows = etf_rows(600, start=240)                 # 04:00부터 이어진 ETF 봉
+        bars = to_day_bars(rows, 9, 0, DAY)
+        self.assertIsNone(d2.etf_state(bars, 600))       # 문서 기준: 정규장 6봉뿐
+        state = d2.etf_state_loose(bars, 600)
+        self.assertIsNotNone(state)
+        self.assertTrue(0 <= state["rsi"] <= 100)
+        self.assertIsNone(d2.etf_state_loose(to_day_bars(
+            etf_rows(600), 9, 0, DAY), 600))            # 프리마켓 봉이 없으면 불가
+
+
+class AnalysisTest(unittest.TestCase):
+    """분석이 목적이다: 두 조건을 매번 함께 평가하고, 신호는 따로 따라가 적는다."""
+
+    def gapless(self, minute=645):
+        api = FakeAPI(minute)
+        api.drop = {"SOXX": 240}        # 04:00 봉이 없다 → 문서 기준은 갭 미확인
+        return api
+
+    def test_adventure_profile_trades_where_the_document_rule_cannot(self):
+        engine, api = make(self.gapless(), profile="adventure")
+        engine.step()
+        self.assertEqual(engine.position["ticker"], "SOXL")
+        self.assertEqual(engine.strategy_id, "STR-V5A-ADV")
+        self.assertEqual(engine.last_eval["profiles"]["strict"]["ticker"], None)
+        self.assertEqual(engine.last_eval["profiles"]["adventure"]["ticker"],
+                         "SOXL")
+
+    def test_other_profiles_signal_is_tracked_without_touching_the_account(self):
+        engine, api = make(self.gapless())              # 문서 기준으로 운용
+        for second in (20, 55):
+            at(engine, 645, second)
+        at(engine, 646, 30)                             # 세 번 보고 평가를 닫는다
+        self.assertIsNone(engine.position)
+        self.assertEqual(engine.trades, [])
+        self.assertEqual([s["profile"] for s in engine.shadows], ["adventure"])
+        shadow = engine.shadows[0]
+        api.price["SOXL"] = shadow["tp"] - 0.3
+        at(engine, 650)
+        api.price["SOXL"] = shadow["entry"] - 0.4       # 잠깐 눌림
+        at(engine, 655)
+        api.price["SOXL"] = shadow["tp"] + 0.1
+        at(engine, 660)
+        self.assertEqual(engine.shadows, [])
+        done = engine.signals[-1]
+        self.assertEqual((done["profile"], done["reason"]), ("adventure", "익절"))
+        self.assertAlmostEqual(done["ret"], 0.02)
+        self.assertGreater(done["mfe"], 0.02)           # 보유 중 최대 상승
+        self.assertLess(done["mae"], 0)                 # 보유 중 최대 하락
+        self.assertEqual(engine.equity, 4900.0)         # 모의 계좌는 그대로
+
+    def test_both_profiles_are_tracked_when_both_signal(self):
+        engine, api = make()
+        engine.step()
+        self.assertEqual(sorted(s["profile"] for s in engine.shadows),
+                         ["adventure", "strict"])
+        self.assertIsNotNone(engine.position)
+        api.price["SOXL"] = engine.position["sl"] - 0.2
+        at(engine, 650)
+        self.assertEqual([s["reason"] for s in engine.signals], ["손절", "손절"])
+        self.assertEqual(engine.trades[-1]["reason"], "손절")
+        self.assertLess(engine.trades[-1]["mae"], -0.02)
+
+    def test_tracking_ends_with_the_session(self):
+        engine, api = make(self.gapless())
+        for second in (20, 55):
+            at(engine, 645, second)
+        at(engine, 646, 30)
+        at(engine, 958)
+        self.assertEqual(engine.signals[-1]["reason"], "세션 종료")
+
+    def test_evaluation_continues_while_holding(self):
+        api = FakeAPI(645)
+        engine, _ = make(api)
+        engine.step()
+        self.assertIsNotNone(engine.position)
+        api.minute = 690
+        at(engine, 690)
+        self.assertEqual(len(engine.evals), 2)
+        self.assertIn("이미 보유 중", engine.last_eval["reason"])
+        self.assertEqual(engine.day["trades"], 1)
+
+    def test_summary_counts_signals_outcomes_and_the_condition_funnel(self):
+        engine, api = make(self.gapless())
+        for second in (20, 55):
+            at(engine, 645, second)
+        at(engine, 646, 30)
+        api.price["SOXL"] = engine.shadows[0]["tp"] + 0.1
+        at(engine, 650)
+        summary = engine.analysis()
+        adv, strict = summary["adventure"], summary["strict"]
+        self.assertEqual((adv["evals"], adv["signals"], adv["tracked"], adv["tp"]),
+                         (1, 1, 1, 1))
+        self.assertAlmostEqual(adv["avg_ret"], 2.0)
+        self.assertEqual((strict["evals"], strict["signals"], strict["tracked"]),
+                         (1, 0, 0))
+        funnel = {f["name"]: f for f in strict["funnel"]}
+        self.assertEqual(funnel["SOXX 국면"]["pass"], 1)
+        self.assertEqual(funnel["5종목 데이터"]["unknown"], 1)   # 갭을 못 구했다
+        self.assertEqual(engine.snapshot()["analysis"], summary)
+        self.assertIn("모험적: 신호 SOXL", engine.snapshot()["other"])
+
+    def test_csv_export(self):
+        engine, api = make()
+        engine.step()
+        api.price["SOXL"] = engine.position["tp"] + 0.1
+        at(engine, 650)
+        evals = engine.export_csv("evals").splitlines()
+        self.assertTrue(evals[0].startswith("\ufeff날짜,시각(ET),세션,프로필"))
+        self.assertTrue(any("문서 기준" in line and "ETF RSI 50~70" in line
+                            for line in evals))
+        self.assertTrue(any("모험적" in line for line in evals))
+        signals = engine.export_csv("signals").splitlines()
+        self.assertEqual(len(signals), 3)               # 머리글 + 두 조건의 신호
+        self.assertIn("익절", signals[1])
+        trades = engine.export_csv("trades").splitlines()
+        self.assertEqual(len(trades), 2)
+        self.assertIn("SOXL", trades[1])
+        with self.assertRaises(ValueError):
+            engine.export_csv("everything")
+
+    def test_analysis_survives_a_change_of_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = os.path.join(tmp, "state.json")
+            engine, api = make(state_path=state)
+            engine.step()
+            api.price["SOXL"] = engine.position["tp"] + 0.1
+            at(engine, 650)
+            again, _ = make(api, minute=660, state_path=state,
+                            profile="adventure")
+            self.assertFalse(again.restore_state())     # 모의 계좌는 새로
+            self.assertEqual(again.equity, 4900.0)
+            self.assertEqual(len(again.evals), 1)       # 분석 기록은 이어 간다
+            self.assertEqual(len(again.signals), 2)
 
 
 if __name__ == "__main__":
