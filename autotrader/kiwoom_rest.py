@@ -378,6 +378,40 @@ class KiwoomRestClient:
         bars.sort(key=lambda b: b["t"])
         return bars[-count:]
 
+    def daily_bars(self, code: str, count: int = 80) -> list[dict]:
+        """미국주식 일봉(usa06012)을 오래된 것부터: [{"d": "YYYYMMDD", "c": 종가}].
+
+        수정주가 기준이다. 시작일자의 뜻(그날부터인지 그날까지인지)이 명세에
+        분명하지 않아, 먼저 비워서 조회하고 모자라면 약 130일 전으로 다시 조회해
+        더 많이 받은 쪽을 쓴다. 최신 여부는 쓰는 쪽에서 확인한다.
+        """
+        if self.market != "us":
+            raise KiwoomRestError("일봉 조회는 미국주식만 지원한다")
+        best: list[dict] = []
+        older = time.strftime("%Y%m%d", time.gmtime(time.time() - 130 * 86400))
+        for start in ("", older):
+            res = self._call("/api/us/chart", "usa06012",
+                             {"stex_tp": self.resolve_exchange(code),
+                              "stk_cd": code, "strt_dt": start,
+                              "upd_stkpc_tp": "1", "exrt_appl_tp": "0"})
+            rows = []
+            for row in res.get("result_list") or []:
+                day = str(row.get("dt", "")).strip()
+                try:
+                    close = self._parse_price(row.get("cur_prc"))
+                except (TypeError, ValueError):
+                    continue
+                if len(day) == 8 and day.isdigit() and close > 0:
+                    rows.append({"d": day, "c": close})
+            if len(rows) > len(best):
+                best = rows
+            if len(best) >= count:
+                break
+        if not best:
+            raise KiwoomRestError(f"{code} 일봉을 받지 못했다")
+        unique = {row["d"]: row for row in best}
+        return [unique[day] for day in sorted(unique)][-count:]
+
     def send_market_order(self, account_no: str, code: str, side: str,
                           quantity: int, kr_exchange: str = "KRX",
                           limit_price: float | None = None) -> str:
